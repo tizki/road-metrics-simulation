@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,13 +12,14 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/golang/snappy"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/prometheus/prometheus/prompb"
 )
 
 type Road struct {
 	name        string
-	currentCars float64
+	currentCars int64
 	mutex       sync.RWMutex
 	entryRate   int64
 	exitRate    int64
@@ -57,6 +59,27 @@ var (
 	// Map to store all roads
 	roads      = make(map[string]*Road)
 	roadsMutex sync.RWMutex
+
+	travelTimeHistogram = promauto.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name: "road_travel_time_seconds",
+			Help: "Time taken for cars to travel through the road segment",
+			// More granular buckets for better aggregation
+			Buckets: []float64{
+				15,   // 15 seconds
+				30,   // 30 seconds
+				60,   // 1 minute
+				120,  // 2 minutes
+				180,  // 3 minutes
+				300,  // 5 minutes
+				600,  // 10 minutes
+				900,  // 15 minutes
+				1800, // 30 minutes
+			},
+		},
+		// Adding road_type label for better aggregation
+		[]string{"road_name", "traffic_condition", "road_type"},
+	)
 )
 
 func NewRoad(name string) *Road {
@@ -83,7 +106,7 @@ func (r *Road) simulateCarEntry() {
 		delay := time.Duration(rand.Int63n(1000)/currentRate+atomic.LoadInt64(&r.minDelay)) * time.Millisecond
 
 		r.mutex.RLock()
-		canAdd := r.currentCars < float64(r.capacity)
+		canAdd := r.currentCars < r.capacity
 		r.mutex.RUnlock()
 
 		if canAdd {
@@ -92,7 +115,7 @@ func (r *Road) simulateCarEntry() {
 
 			r.mutex.Lock()
 			r.currentCars++
-			carsOnRoad.WithLabelValues(r.name).Set(r.currentCars)
+			carsOnRoad.WithLabelValues(r.name).Set(float64(r.currentCars))
 			r.mutex.Unlock()
 
 			carCounter.WithLabelValues(r.name, color, maker).Inc()
@@ -114,7 +137,7 @@ func (r *Road) simulateCarExit() {
 		if canRemove {
 			r.mutex.Lock()
 			r.currentCars--
-			carsOnRoad.WithLabelValues(r.name).Set(r.currentCars)
+			carsOnRoad.WithLabelValues(r.name).Set(float64(r.currentCars))
 			r.mutex.Unlock()
 		}
 
@@ -141,7 +164,7 @@ func setRate(w http.ResponseWriter, r *http.Request) {
 	road.mutex.RUnlock()
 
 	// Define target cars for each pattern
-	var targetCars float64
+	var targetCars int64
 	switch rate {
 	case "rush_hour":
 		atomic.StoreInt64(&road.entryRate, 8)
@@ -149,21 +172,21 @@ func setRate(w http.ResponseWriter, r *http.Request) {
 		atomic.StoreInt64(&road.capacity, 150)
 		atomic.StoreInt64(&road.minDelay, 100)
 		trafficPattern.WithLabelValues(road.name).Set(3)
-		targetCars = float64(road.capacity) * 0.8 // 80% of capacity for rush hour
+		targetCars = road.capacity * 8 / 10
 	case "night":
-		atomic.StoreInt64(&road.entryRate, 1)    // Keep at minimum
-		atomic.StoreInt64(&road.exitRate, 12)    // Increased exit rate even more
-		atomic.StoreInt64(&road.capacity, 50)    // Keep reduced capacity
-		atomic.StoreInt64(&road.minDelay, 10000) // Much longer delay (10 seconds)
+		atomic.StoreInt64(&road.entryRate, 1)
+		atomic.StoreInt64(&road.exitRate, 12)
+		atomic.StoreInt64(&road.capacity, 50)
+		atomic.StoreInt64(&road.minDelay, 10000)
 		trafficPattern.WithLabelValues(road.name).Set(1)
-		targetCars = float64(road.capacity) * 0.05 // Only 5% of capacity for night
+		targetCars = road.capacity * 5 / 100
 	default: // normal daytime
 		atomic.StoreInt64(&road.entryRate, 3)
-		atomic.StoreInt64(&road.exitRate, 4)    // Slightly higher exit rate
-		atomic.StoreInt64(&road.capacity, 100)  // Lower capacity
-		atomic.StoreInt64(&road.minDelay, 1000) // Increased delay
+		atomic.StoreInt64(&road.exitRate, 4)
+		atomic.StoreInt64(&road.capacity, 100)
+		atomic.StoreInt64(&road.minDelay, 1000)
 		trafficPattern.WithLabelValues(road.name).Set(2)
-		targetCars = float64(road.capacity) * 0.4 // 40% of capacity for normal
+		targetCars = road.capacity * 4 / 10
 	}
 
 	// If we need to reduce traffic, rapidly remove cars
@@ -171,7 +194,7 @@ func setRate(w http.ResponseWriter, r *http.Request) {
 		road.mutex.Lock()
 		adjustment := currentCars - targetCars
 		road.currentCars -= adjustment
-		carsOnRoad.WithLabelValues(road.name).Set(road.currentCars)
+		carsOnRoad.WithLabelValues(road.name).Set(float64(road.currentCars))
 		road.mutex.Unlock()
 	}
 
@@ -411,6 +434,36 @@ func backfillData(w http.ResponseWriter, r *http.Request) {
 	fmt.Printf("Backfill data sent successfully. Time range: %v to %v\n",
 		time.UnixMilli(startTime.UnixMilli()),
 		time.UnixMilli(endTime.UnixMilli()))
+}
+
+func simulateTraffic() {
+	for _, road := range roads {
+		// Determine road type (you can add this field to your Road struct)
+		roadType := "highway"
+		if strings.Contains(road.name, "road-") {
+			roadType = "local"
+		}
+
+		var travelTime float64
+		switch road.trafficCondition {
+		case "normal":
+			travelTime = 60 + rand.Float64()*120 // 1-3 minutes
+		case "rush":
+			if roadType == "highway" {
+				travelTime = 180 + rand.Float64()*300 // 3-8 minutes
+			} else {
+				travelTime = 300 + rand.Float64()*600 // 5-15 minutes
+			}
+		case "night":
+			travelTime = 30 + rand.Float64()*30 // 30-60 seconds
+		}
+
+		travelTimeHistogram.WithLabelValues(
+			road.name,
+			road.trafficCondition,
+			roadType,
+		).Observe(travelTime)
+	}
 }
 
 func main() {
